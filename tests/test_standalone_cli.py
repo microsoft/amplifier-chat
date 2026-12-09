@@ -28,12 +28,9 @@ def cli_runtime(tmp_path, monkeypatch):
             monkeypatch.delenv(name)
     monkeypatch.setenv("AMPLIFIERD_DAEMON_SESSION_PATH", "unchanged")
 
-    settings_type = config.DaemonSettings
-    monkeypatch.setattr(
-        config,
-        "DaemonSettings",
-        lambda: settings_type(_settings_dir=tmp_path, home_dir=tmp_path),
-    )
+    # Keep the real settings class: it refers to its own class-level settings
+    # source state while constructing. Only redirect the user settings directory.
+    monkeypatch.setattr(config, "_DEFAULT_HOME_DIR", tmp_path)
     effects = {}
     for module, name in (
         (logging, "basicConfig"),
