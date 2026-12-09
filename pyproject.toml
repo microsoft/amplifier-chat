@@ -44,6 +44,11 @@ allow-direct-references = true
 [tool.uv]
 exclude-newer = "14 days"
 
+[[tool.uv.index]]
+name = "public-mirror"
+url = "https://packagefeedproxy.microsoft.io/pypi/simple"
+default = true
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/chat_plugin", "src/amplifierd"]
 
