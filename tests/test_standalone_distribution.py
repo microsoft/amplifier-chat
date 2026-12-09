@@ -33,23 +33,28 @@ def test_installed_chat_metadata_pins_both_daemon_extras():
         )
 
 
-def test_normal_imports_use_installed_chat_overlay_bytes():
+def test_normal_import_uses_installed_chat_cli_bytes():
     site_packages = Path(sysconfig.get_path("purelib")).resolve()
-    sources = [ROOT / "src" / "chat_plugin" / "cli.py"]
-    sources.extend(sorted((ROOT / "src" / "amplifierd").rglob("*.py")))
-    assert len(sources) == 8
-    for source in sources:
-        relative = source.relative_to(ROOT / "src")
-        module = importlib.import_module(".".join(relative.with_suffix("").parts))
-        installed = Path(module.__file__).resolve()
-        assert installed.is_relative_to(site_packages), installed
-        assert installed == site_packages / relative
-        assert hashlib.sha256(installed.read_bytes()).digest() == hashlib.sha256(
-            source.read_bytes()
-        ).digest(), relative
+    source = ROOT / "src" / "chat_plugin" / "cli.py"
+    module = importlib.import_module("chat_plugin.cli")
+    installed = Path(module.__file__).resolve()
+    assert installed == site_packages / "chat_plugin" / "cli.py"
+    assert hashlib.sha256(installed.read_bytes()).digest() == hashlib.sha256(
+        source.read_bytes()
+    ).digest()
 
 
-def test_upstream_app_and_boundary_modules_match_daemon_wheel_record():
+def test_chat_and_daemon_have_disjoint_distribution_paths():
+    chat = importlib.metadata.distribution("amplifier-chat")
+    daemon = importlib.metadata.distribution("amplifierd")
+    # Compare every resolved RECORD path, not only module filenames.
+    chat_paths = {Path(chat.locate_file(item)).resolve() for item in chat.files or []}
+    daemon_paths = {Path(daemon.locate_file(item)).resolve() for item in daemon.files or []}
+    assert not chat_paths.intersection(daemon_paths)
+    assert not any(str(item).startswith("amplifierd/") for item in chat.files or [])
+
+
+def test_all_daemon_modules_match_their_single_owner_wheel_record():
     daemon = importlib.metadata.distribution("amplifierd")
     records = {str(item): item for item in daemon.files or []}
     for name in (
@@ -57,6 +62,13 @@ def test_upstream_app_and_boundary_modules_match_daemon_wheel_record():
         "amplifierd.config",
         "amplifierd.security.hosts",
         "amplifierd.security.middleware",
+        "amplifierd.persistence",
+        "amplifierd.spawn",
+        "amplifierd.threading",
+        "amplifierd.routes.agents",
+        "amplifierd.routes.sessions",
+        "amplifierd.state.session_handle",
+        "amplifierd.state.session_manager",
     ):
         relative = name.replace(".", "/") + ".py"
         record = records[relative]

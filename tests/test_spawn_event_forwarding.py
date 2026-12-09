@@ -7,13 +7,86 @@ execute() calls run off the main event loop, preventing blocking SSE streams.
 
 from __future__ import annotations
 
-import pathlib
+import inspect
+import pytest
 
-SPAWN_PY = pathlib.Path(__file__).parent.parent / "src" / "amplifierd" / "spawn.py"
+spawn = pytest.importorskip("amplifierd.spawn")
 
 
 def source() -> str:
-    return SPAWN_PY.read_text()
+    return inspect.getsource(spawn)
+
+
+@pytest.mark.asyncio
+async def test_installed_spawn_registers_forwards_and_cleans_up(monkeypatch):
+    """Exercise the real spawn orchestration with synthetic session boundaries."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    import amplifier_core
+    from amplifierd import threading
+
+    coordinator = SimpleNamespace(
+        mount=AsyncMock(),
+        register_capability=Mock(),
+        get=Mock(return_value=None),
+        hooks=None,
+    )
+    child = SimpleNamespace(
+        session_id="synthetic-child",
+        coordinator=coordinator,
+        initialize=AsyncMock(),
+    )
+    monkeypatch.setattr(amplifier_core, "AmplifierSession", Mock(return_value=child))
+    wrap = Mock()
+    monkeypatch.setattr(threading, "wrap_tools_for_threading", wrap)
+    child_handle = SimpleNamespace(execute=AsyncMock(return_value="synthetic result"))
+    manager = SimpleNamespace(
+        projects_dir=None,
+        register=AsyncMock(return_value=child_handle),
+        destroy=AsyncMock(),
+    )
+    parent = SimpleNamespace(
+        session_id="synthetic-parent",
+        coordinator=SimpleNamespace(
+            get_capability=Mock(return_value="/synthetic/work"),
+        ),
+    )
+    parent_handle = SimpleNamespace(
+        working_dir="/synthetic/work",
+        register_child=Mock(),
+    )
+    effective_bundle = SimpleNamespace(
+        to_mount_plan=Mock(return_value={}), instruction=None, context=None
+    )
+    prepared = SimpleNamespace(
+        bundle=SimpleNamespace(compose=Mock(return_value=effective_bundle)),
+        resolver=object(),
+    )
+    result = await spawn._spawn_with_event_forwarding(
+        prepared=prepared,
+        child_bundle=object(),
+        agent_name="synthetic-agent",
+        instruction="synthetic instruction",
+        parent_session=parent,
+        sub_session_id=None,
+        orchestrator_config=None,
+        parent_messages=None,
+        provider_preferences=None,
+        self_delegation_depth=0,
+        session_manager=manager,
+        parent_handle=parent_handle,
+    )
+
+    child.initialize.assert_awaited_once()
+    wrap.assert_called_once_with(child)
+    parent_handle.register_child.assert_called_once_with(
+        "synthetic-child", "synthetic-agent"
+    )
+    child_handle.execute.assert_awaited_once_with("synthetic instruction")
+    manager.destroy.assert_awaited_once_with("synthetic-child")
+    assert result["output"] == "synthetic result"
+    assert result["session_id"] == "synthetic-child"
 
 
 # ---------------------------------------------------------------------------

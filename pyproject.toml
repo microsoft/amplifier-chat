@@ -50,7 +50,7 @@ url = "https://packagefeedproxy.microsoft.io/pypi/simple"
 default = true
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/chat_plugin", "src/amplifierd"]
+packages = ["src/chat_plugin"]
 
 [tool.pyright]
 pythonVersion = "3.12"

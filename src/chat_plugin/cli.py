@@ -81,6 +81,10 @@ def main(
             "set AMPLIFIERD_ALLOW_UNAUTHENTICATED_NETWORK=true."
         )
 
+    # The factory (including reload workers) constructs fresh settings. Keep its
+    # Host allow-list consistent with the validated CLI bind, not the old default.
+    os.environ["AMPLIFIERD_HOST"] = effective_host
+
     logging.basicConfig(
         level=_LOG_LEVELS.get(effective_log_level.lower(), logging.INFO),
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",

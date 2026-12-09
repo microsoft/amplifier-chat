@@ -57,6 +57,7 @@ def test_network_bind_rejected_before_side_effects(host, cli_runtime):
     assert "AMPLIFIERD_API_KEY" in result.output
     assert "--api-key" not in result.output
     assert os.environ["AMPLIFIERD_DAEMON_SESSION_PATH"] == "unchanged"
+    assert "AMPLIFIERD_HOST" not in os.environ
     for effect in cli_runtime.values():
         effect.assert_not_called()
 
@@ -108,3 +109,49 @@ def test_cli_host_overrides_network_host_in_settings(cli_runtime, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert cli_runtime["run"].call_args.kwargs["host"] == "127.0.0.1"
+
+
+@pytest.mark.parametrize("reload", [False, True])
+def test_cli_hostname_reaches_real_factory_host_validation(cli_runtime, monkeypatch, reload):
+    import asyncio
+    import importlib
+
+    import httpx
+    from amplifierd.security import hosts, origins
+    from chat_plugin import create_router
+
+    monkeypatch.setenv("AMPLIFIERD_API_KEY", "synthetic-cli-key")
+    monkeypatch.setenv("CHAT_PLUGIN_HOME_DIR", str(config._DEFAULT_HOME_DIR / "chat"))
+    monkeypatch.setattr(hosts, "get_dns_name", lambda: None)
+    monkeypatch.setattr(origins, "get_dns_name", lambda: None)
+    observed = {}
+
+    def run_factory(app_path, **kwargs):
+        module, name = app_path.split(":")
+        app = getattr(importlib.import_module(module), name)()
+        observed["host"] = app.state.settings.host
+        app.state.session_manager = None
+        app.state.event_bus = None
+        app.state.bundle_registry = None
+        app.include_router(create_router(app.state))
+
+        async def request():
+            transport = httpx.ASGITransport(app=app, client=("198.51.100.20", 12345))
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://chat.example"
+            ) as client:
+                return await client.get(
+                    "/chat/health", headers={"authorization": "Bearer synthetic-cli-key"}
+                )
+
+        observed["status"] = asyncio.run(request()).status_code
+        assert kwargs["reload"] is reload
+
+    cli_runtime["run"].side_effect = run_factory
+    args = ["--host", "chat.example", "--no-browser"]
+    if reload:
+        args.append("--reload")
+    result = CliRunner().invoke(main, args)
+
+    assert result.exit_code == 0, repr(result.exception)
+    assert observed == {"host": "chat.example", "status": 200}
