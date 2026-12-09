@@ -12,12 +12,12 @@ dependencies = [
 
 [project.optional-dependencies]
 standalone = [
-    "amplifierd @ git+https://github.com/microsoft/amplifierd",
+    "amplifierd @ git+https://github.com/microsoft/amplifierd@8571e6ae2da672c555614fcef0c62f8546eb3111",
     "uvicorn[standard]>=0.30",
     "click>=8.0",
 ]
 dev = [
-    "amplifierd @ git+https://github.com/microsoft/amplifierd",
+    "amplifierd @ git+https://github.com/microsoft/amplifierd@8571e6ae2da672c555614fcef0c62f8546eb3111",
     "uvicorn[standard]>=0.30",
     "click>=8.0",
 ]

@@ -1,5 +1,12 @@
 # AGENTS.md — amplifier-chat
 
+## Dependency cooldown
+
+Third-party package versions must have been published for at least 14 days.
+`pyproject.toml` enforces this for uv with `tool.uv.exclude-newer = "14 days"`.
+Apply the same minimum to unlocked build/test installs and other package managers;
+do not lower or bypass it without the owner's approval.
+
 ## Vendor Bundle
 
 The chat UI uses a vendored JavaScript bundle at
