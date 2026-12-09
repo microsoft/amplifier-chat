@@ -33,3 +33,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 .worktrees/
+
+# Vendor build dependencies
+node_modules/

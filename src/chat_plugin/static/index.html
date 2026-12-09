@@ -3596,32 +3596,24 @@
     return haystack.includes(query);
   }
 
-  // HTML sanitizer — uses DOMPurify when available (loaded via vendor.js),
-  // falls back to a basic strip for dev/offline use.
-  const sanitizeHtml = (() => {
-    if (typeof DOMPurify !== 'undefined') {
-      return (html) => DOMPurify.sanitize(html);
+  // All rendered markdown uses the bundled DOMPurify HTML profile. If it
+  // cannot sanitize, display escaped text rather than interpreting markup.
+  const sanitizeHtml = (html) => {
+    const text = String(html ?? '');
+    try {
+      if (typeof DOMPurify !== 'undefined' &&
+          DOMPurify?.isSupported === true &&
+          typeof DOMPurify.sanitize === 'function') {
+        const clean = DOMPurify.sanitize(text, { USE_PROFILES: { html: true } });
+        if (typeof clean === 'string') return clean;
+      }
+    } catch {
+      // A failed sanitizer must use the same text-only path as a missing one.
     }
-    // Fallback: strip dangerous tags and event handlers
-    console.warn('[chat] DOMPurify not loaded — using basic HTML sanitizer. Rebuild vendor.js to fix.');
-    return (html) => {
-      const div = document.createElement('div');
-      div.innerHTML = html;
-      const dangerous = div.querySelectorAll('script,iframe,object,embed,link,style,meta,base,form');
-      dangerous.forEach(el => el.remove());
-      const UNSAFE_ATTRS = ['src', 'href', 'action', 'formaction', 'data', 'xlink:href'];
-      const UNSAFE_PROTO = /^\s*(javascript|data|vbscript):/i;
-      div.querySelectorAll('*').forEach(el => {
-        Array.from(el.attributes).forEach(attr => {
-          if (attr.name.startsWith('on') ||
-              (UNSAFE_ATTRS.includes(attr.name) && UNSAFE_PROTO.test(attr.value))) {
-            el.removeAttribute(attr.name);
-          }
-        });
-      });
-      return div.innerHTML;
-    };
-  })();
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+  };
 
   function transcriptToChronoItems(transcript) {
     const items = [];

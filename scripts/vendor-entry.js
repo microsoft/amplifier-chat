@@ -1,8 +1,7 @@
 // vendor-entry.js — esbuild entry point for vendor.js
 // Bundles all third-party libraries used by the chat UI into a single file.
 //
-// Usage:  node scripts/build-vendor.mjs
-//   or:   bash scripts/build-vendor.sh
+// Usage: bash scripts/build-vendor.sh
 //
 // Libraries:
 //   preact   — Virtual DOM (React-compatible)

@@ -1,0 +1,15 @@
+{
+  "name": "amplifier-chat-vendor",
+  "private": true,
+  "engines": {
+    "node": ">=22.18.0",
+    "npm": ">=11.10.0"
+  },
+  "devDependencies": {
+    "dompurify": "3.5.0",
+    "esbuild": "0.25.0",
+    "htm": "3.1.1",
+    "marked": "9.1.6",
+    "preact": "10.28.4"
+  }
+}
