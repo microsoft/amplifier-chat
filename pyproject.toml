@@ -41,6 +41,9 @@ build-backend = "hatchling.build"
 [tool.hatch.metadata]
 allow-direct-references = true
 
+[tool.uv]
+exclude-newer = "14 days"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/chat_plugin", "src/amplifierd"]
 

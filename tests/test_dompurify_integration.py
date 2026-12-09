@@ -1,96 +1,160 @@
-"""
-Tests for S-26: DOMPurify integration.
+"""Exercise the shipped vendor bundle and chat rendering helpers in a browser."""
 
-Replace the hand-rolled sanitizeHtml with DOMPurify.sanitize for
-production-quality XSS protection.
-
-Deliverables:
-  - scripts/build-vendor.sh  — vendor rebuild script
-  - scripts/vendor-entry.js  — esbuild entry point with DOMPurify import
-  - index.html               — sanitizeHtml uses DOMPurify when available
-  - AGENTS.md                — documents the vendor build process
-"""
-
+import html
+import json
+import os
 import pathlib
-import stat
+import re
+import shutil
+import subprocess
+
+import pytest
 
 ROOT = pathlib.Path(__file__).parent.parent
-INDEX_HTML = ROOT / "src" / "chat_plugin" / "static" / "index.html"
+STATIC = ROOT / "src" / "chat_plugin" / "static"
 
 
-def html():
-    return INDEX_HTML.read_text()
+def source_between(start, end):
+    source = (STATIC / "index.html").read_text()
+    return source[source.index(start):source.index(end, source.index(start))]
 
 
-class TestBuildInfrastructure:
-    def test_build_vendor_sh_exists(self):
-        """scripts/build-vendor.sh must exist."""
-        assert (ROOT / "scripts" / "build-vendor.sh").is_file()
-
-    def test_build_vendor_sh_executable(self):
-        """scripts/build-vendor.sh must be executable."""
-        path = ROOT / "scripts" / "build-vendor.sh"
-        assert path.stat().st_mode & stat.S_IXUSR, (
-            "build-vendor.sh must have executable permission"
-        )
-
-    def test_build_vendor_sh_installs_dompurify(self):
-        """build-vendor.sh must install dompurify."""
-        content = (ROOT / "scripts" / "build-vendor.sh").read_text()
-        assert "dompurify" in content.lower(), "build-vendor.sh must install dompurify"
-
-    def test_vendor_entry_js_exists(self):
-        """scripts/vendor-entry.js must exist."""
-        assert (ROOT / "scripts" / "vendor-entry.js").is_file()
-
-    def test_vendor_entry_imports_dompurify(self):
-        """vendor-entry.js must import DOMPurify."""
-        content = (ROOT / "scripts" / "vendor-entry.js").read_text()
-        assert "dompurify" in content.lower(), "vendor-entry.js must import DOMPurify"
-
-    def test_vendor_entry_exports_dompurify(self):
-        """vendor-entry.js must export DOMPurify to window."""
-        content = (ROOT / "scripts" / "vendor-entry.js").read_text()
-        assert "window.DOMPurify" in content, (
-            "vendor-entry.js must set window.DOMPurify"
-        )
+@pytest.fixture(scope="module")
+def chrome():
+    candidates = [
+        os.environ.get("CHROME_BIN"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+        shutil.which("google-chrome"),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ]
+    for candidate in candidates:
+        if candidate and pathlib.Path(candidate).is_file():
+            return candidate
+    if os.environ.get("CHAT_REQUIRE_BROWSER") == "1":
+        pytest.fail("Set CHROME_BIN to Chrome/Chromium for shipped-bundle tests")
+    pytest.skip("Chrome/Chromium unavailable; set CHAT_REQUIRE_BROWSER=1 to require it")
 
 
-class TestSanitizeHtmlReplacement:
-    def test_sanitize_html_uses_dompurify(self):
-        """sanitizeHtml must use DOMPurify.sanitize when available."""
-        content = html()
-        assert "DOMPurify.sanitize" in content, (
-            "DOMPurify.sanitize not found in index.html"
-        )
+def run_browser(chrome, tmp_path, checks):
+    # Only pure helpers are extracted; the app's API/startup code is never run.
+    helpers = "\n".join([
+        source_between("  function makeId()", "  function getArgPreview("),
+        source_between("  function extractDelegateResponse(", "  function getToolStatusIcon("),
+        source_between("  const sanitizeHtml =", "  function transcriptToChronoItems("),
+        source_between("  function transcriptToChronoItems(", "\n  function "),
+    ])
+    # A local copy loads exactly the shipped bytes, not a package import.
+    shutil.copyfile(STATIC / "vendor.js", tmp_path / "vendor.js")
+    page = tmp_path / "check.html"
+    page.write_text(
+        '<!doctype html><meta charset="utf-8">'
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+        'script-src \'self\' \'unsafe-inline\'; img-src \'none\'; connect-src \'none\'">'
+        '<script src="vendor.js"></script><body><pre id="result">pending</pre><script>'
+        + helpers
+        + """
+        const assert = (condition, label) => { if (!condition) throw Error(label); };
+        const mount = (value) => {
+          const node = document.createElement('div');
+          preact.render(preact.h('div', { dangerouslySetInnerHTML: { __html: value } }), node);
+          return node.firstChild;
+        };
+        try {
+        """
+        + checks
+        + """
+          document.getElementById('result').textContent = JSON.stringify({ok: true});
+        } catch (error) {
+          document.getElementById('result').textContent = JSON.stringify({error: String(error)});
+        }
+        </script>"""
+    )
+    result = subprocess.run(
+        [
+            chrome, "--headless", "--no-first-run", "--disable-extensions",
+            "--disable-background-networking", "--disable-component-update",
+            "--disable-sync", "--no-proxy-server",
+            f"--user-data-dir={tmp_path / 'profile'}", "--dump-dom", page.as_uri(),
+        ],
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    match = re.search(r'<pre id="result">(.*?)</pre>', result.stdout, re.S)
+    assert match, result.stderr[-1000:]
+    assert json.loads(html.unescape(match.group(1))) == {"ok": True}
 
-    def test_no_todo_replace_comment(self):
-        """The old TODO comment about replacing with DOMPurify must be gone."""
-        content = html()
-        assert "TODO: Replace with DOMPurify" not in content, (
-            "Old TODO comment should be removed after DOMPurify integration"
-        )
 
-    def test_fallback_sanitizer_exists(self):
-        """A fallback sanitizer must exist for when DOMPurify isn't loaded."""
-        content = html()
-        # The fallback should still remove dangerous tags
-        assert "script,iframe,object,embed" in content, (
-            "Fallback sanitizer must still strip dangerous tags"
-        )
+def test_vendor_build_is_locked():
+    manifest = json.loads((ROOT / "package.json").read_text())
+    lock = json.loads((ROOT / "package-lock.json").read_text())
+    for name, version in manifest["devDependencies"].items():
+        assert re.fullmatch(r"\d+\.\d+\.\d+", version)
+        assert lock["packages"][f"node_modules/{name}"]["version"] == version
+    assert "min-release-age=14" in (ROOT / ".npmrc").read_text()
+    build = (ROOT / "scripts" / "build-vendor.sh").read_text()
+    assert "npm ci" in build
+    assert "npx " not in build
 
 
-class TestAgentsMd:
-    def test_agents_md_exists(self):
-        """AGENTS.md must exist at project root."""
-        assert (ROOT / "AGENTS.md").is_file()
+def test_shipped_bundle_preserves_html_profile(chrome, tmp_path):
+    run_browser(chrome, tmp_path, """
+      assert(DOMPurify.isSupported === true, 'shipped sanitizer supported');
+      assert(DOMPurify.version === '3.5.0', 'shipped sanitizer version');
+      const node = mount(sanitizeHtml(marked.parse(
+        '**Hello** [guide](https://example.com/guide)\\n\\n' +
+        '| A | B |\\n| - | - |\\n| one | two |\\n\\n```js\\nconst n = 1;\\n```'
+      )));
+      assert(node.querySelector('strong').textContent === 'Hello', 'strong markup');
+      assert(node.querySelector('a').getAttribute('href') === 'https://example.com/guide', 'link');
+      assert(node.querySelector('table td').textContent === 'one', 'table');
+      assert(node.querySelector('pre code').textContent.includes('const n = 1;'), 'code');
+      const filtered = mount(sanitizeHtml(
+        '<p data-note="sample" onclick="">note</p><svg><title>diagram</title></svg>' +
+        '<iframe title="sample"></iframe><form><input name="sample"></form>'
+      ));
+      assert(filtered.querySelector('p').textContent === 'note', 'safe text');
+      assert(!filtered.querySelector('p').hasAttribute('onclick'), 'event attribute removed');
+      assert(!filtered.querySelector('svg,iframe'), 'HTML profile only');
+    """)
 
-    def test_agents_md_mentions_vendor_build(self):
-        """AGENTS.md must document the vendor build process."""
-        content = (ROOT / "AGENTS.md").read_text()
-        assert "build-vendor" in content, "AGENTS.md must mention build-vendor script"
 
-    def test_agents_md_mentions_dompurify(self):
-        """AGENTS.md must mention DOMPurify."""
-        content = (ROOT / "AGENTS.md").read_text()
-        assert "DOMPurify" in content, "AGENTS.md must mention DOMPurify"
+@pytest.mark.parametrize("replacement", [
+    "delete window.DOMPurify",
+    "window.DOMPurify = null",
+    "window.DOMPurify = {isSupported: false, sanitize: () => {throw Error('unused')}}",
+    "window.DOMPurify = {isSupported: true}",
+    "window.DOMPurify = {isSupported: true, sanitize: () => {throw Error('sample')}}",
+    "window.DOMPurify = {isSupported: true, sanitize: () => ({})}",
+])
+def test_unavailable_sanitizer_displays_text(chrome, tmp_path, replacement):
+    run_browser(chrome, tmp_path, replacement + """
+      const input = '<p title="sample">text &amp; more</p>';
+      const node = mount(sanitizeHtml(input));
+      assert(node.children.length === 0, 'text-only fallback');
+      assert(node.textContent === input, 'original text preserved');
+    """)
+
+
+def test_model_tool_and_incremental_rendering(chrome, tmp_path):
+    run_browser(chrome, tmp_path, """
+      const sample = '**Sample** <iframe title="sample"></iframe>';
+      const check = (value, label) => {
+        const node = mount(value);
+        assert(node.querySelector('strong')?.textContent === 'Sample', label + ' formatting');
+        assert(!node.querySelector('iframe'), label + ' profile');
+      };
+      for (const content of [sample, [{type: 'text', text: sample}]]) {
+        check(transcriptToChronoItems([{role: 'assistant', content}])[0].htmlContent, 'model');
+      }
+      check(extractDelegateResponse({
+        toolName: 'delegate', result: JSON.stringify({response: sample})
+      }).htmlContent, 'delegate');
+      check(formatToolResult({
+        toolName: 'web_search', result: {results: [{title: sample, url: 'https://example.com'}]}
+      }).htmlContent, 'tool');
+      for (let end = 1; end <= sample.length; end++) {
+        const node = mount(sanitizeHtml(marked.parse(sample.slice(0, end))));
+        assert(!node.querySelector('iframe'), 'incremental profile');
+      }
+      check(sanitizeHtml(marked.parse(sample)), 'final');
+    """)

@@ -5,7 +5,7 @@
 # exposes globals (window.preact, window.preactHooks, window.html,
 # window.marked, window.DOMPurify).
 #
-# Prerequisites: Node.js >= 18
+# Prerequisites: Node.js >= 22.18, npm >= 11.10
 #
 # Usage:
 #   bash scripts/build-vendor.sh
@@ -21,33 +21,26 @@ OUT="$ROOT_DIR/src/chat_plugin/static/vendor.js"
 
 cd "$ROOT_DIR"
 
-# Install deps (creates a temporary node_modules)
+# npm before 11.10 does not enforce .npmrc's dependency cooldown.
+NPM_VERSION="$(npm --version)"
+node -e 'const [major, minor] = process.argv[1].split(".").map(Number);
+  if (major < 11 || (major === 11 && minor < 10)) {
+    console.error("Vendor builds require npm >= 11.10 (dependency cooldown).");
+    process.exit(1);
+  }' "$NPM_VERSION"
+
 echo "Installing vendor dependencies..."
-npm install --no-save \
-  preact@10 \
-  htm@3 \
-  marked@9 \
-  dompurify@3 \
-  esbuild@0.20
+npm ci
 
 echo "Bundling vendor.js..."
-npx esbuild scripts/vendor-entry.js \
+./node_modules/.bin/esbuild scripts/vendor-entry.js \
   --bundle \
   --format=iife \
   --global-name=_vendor \
   --minify \
   --target=es2020 \
-  --outfile="$OUT"
-
-# Prepend header comment
-HEADER="// vendor.js — vendored frontend bundle for amplifier-distro chat app
-// Libraries: preact@10.x, htm@3.x, marked@9.x, dompurify@3.x
-// Built: $(date -u +%Y-%m-%d)
-// To rebuild: bash scripts/build-vendor.sh
-"
-TEMP=$(mktemp)
-echo "$HEADER" > "$TEMP"
-cat "$OUT" >> "$TEMP"
-mv "$TEMP" "$OUT"
+  --outfile="$OUT" \
+  --banner:js="// vendor.js — generated from package-lock.json
+// To rebuild: bash scripts/build-vendor.sh"
 
 echo "Done → $OUT ($(wc -c < "$OUT" | tr -d ' ') bytes)"
