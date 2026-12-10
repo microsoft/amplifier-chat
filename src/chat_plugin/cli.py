@@ -64,7 +64,7 @@ def main(
 
     import uvicorn
 
-    from amplifierd.config import DaemonSettings
+    from amplifierd.config import DaemonSettings, unauthenticated_network_bind
     from amplifierd.daemon_session import create_session_dir, setup_session_log
 
     settings = DaemonSettings()
@@ -72,6 +72,18 @@ def main(
     effective_host = host if host is not None else settings.host
     effective_port = port if port is not None else settings.port
     effective_log_level = log_level if log_level is not None else settings.log_level
+
+    if unauthenticated_network_bind(settings, effective_host):
+        raise click.UsageError(
+            f"Refusing to listen on {effective_host} without authentication. "
+            "Set AMPLIFIERD_API_KEY or configure AMPLIFIERD_AUTH_ENABLED=true "
+            "with a session verifier. If access is already controlled by a proxy, "
+            "set AMPLIFIERD_ALLOW_UNAUTHENTICATED_NETWORK=true."
+        )
+
+    # The factory (including reload workers) constructs fresh settings. Keep its
+    # Host allow-list consistent with the validated CLI bind, not the old default.
+    os.environ["AMPLIFIERD_HOST"] = effective_host
 
     logging.basicConfig(
         level=_LOG_LEVELS.get(effective_log_level.lower(), logging.INFO),
