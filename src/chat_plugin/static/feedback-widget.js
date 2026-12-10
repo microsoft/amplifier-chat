@@ -28,6 +28,8 @@
     feature: 'enhancement',
     general: 'feedback',
   };
+  var ANALYSIS_POLL_MS = 500;
+  var ANALYSIS_TIMEOUT_MS = 120000;
 
   /* ------------------------------------------------------------------ */
   /*  Icon SVG (chat-bubble + heart)                                     */
@@ -662,10 +664,15 @@
 
     // Analysis lifecycle state
     var apiBase = (window.location.origin || '') + '/chat/api';
-    var analysisSessionId = null;
-    var analysisSSE = null;
+    var analysisId = null;
+    var analysisGeneration = 0;
+    var analysisRunning = false;
+    var analysisPollTimer = null;
+    var analysisDeadlineTimer = null;
+    var findingsTransitionTimer = null;
+    var findingsAnimationFrame = null;
+    var modalClosed = false;
     var analysisComplete = false;
-    var responseText = '';
     var findings = [];
     var findingChecked = {}; // Tracks per-finding checkbox state by index
     var analysisSection = el('div', { className: 'amp-fb-analysis' });
@@ -673,14 +680,31 @@
       el('label', { className: 'amp-fb-label' }, ['Analysis']),
     ]);
 
-    function closeSSE() {
-      if (analysisSSE) { analysisSSE.close(); analysisSSE = null; }
+    function clearAnalysisTimers() {
+      clearTimeout(analysisPollTimer);
+      clearTimeout(analysisDeadlineTimer);
+      analysisPollTimer = null;
+      analysisDeadlineTimer = null;
+    }
+
+    function isCurrentAnalysis(generation, jobId) {
+      return !modalClosed && analysisRunning && generation === analysisGeneration &&
+        (!jobId || jobId === analysisId);
+    }
+
+    function cancelJob(jobId) {
+      // Local cancellation stops polling immediately. Server cancellation is
+      // best effort; do not claim that a detached job was successfully stopped.
+      fetch(apiBase + '/feedback/analysis/' + encodeURIComponent(jobId), {
+        method: 'DELETE',
+      }).catch(function () { /* best effort */ });
     }
 
     var logContainer = null;
 
     function updateAnalysisUI(state, errorMsg) {
       analysisSection.innerHTML = '';
+      analysisSection.style.opacity = '1';
       // Update the label row: "Analysis" + optional action button
       analysisLabelRow.innerHTML = '';
       analysisLabelRow.appendChild(el('label', { className: 'amp-fb-label' }, ['Analysis']));
@@ -702,13 +726,7 @@
         analysisLabelRow.appendChild(el('button', {
           className: 'amp-fb-analysis-cancel',
           type: 'button',
-          onClick: function () {
-            analysisComplete = false;
-            responseText = '';
-            findings = [];
-            findingChecked = {};
-            startAnalysis();
-          },
+          onClick: startAnalysis,
         }, ['Retry']));
         analysisSection.appendChild(
           el('div', { className: 'amp-fb-analysis-error' }, [
@@ -720,7 +738,7 @@
       } else if (state === 'empty') {
         analysisSection.appendChild(
           el('div', { className: 'amp-fb-analysis-empty' }, [
-            '\u2713 No issues found in this session',
+            '\u2713 No recognized infrastructure errors found in available records',
           ])
         );
       } else {
@@ -756,13 +774,16 @@
     }
 
     function transitionToFindings() {
+      var generation = analysisGeneration;
       // Complete the log
       addLogEntry('Found ' + findings.length + ' finding' + (findings.length !== 1 ? 's' : ''));
       completeLogEntry();
       // Fade out log, fade in findings
       analysisSection.style.transition = 'opacity 200ms ease';
       analysisSection.style.opacity = '0';
-      setTimeout(function () {
+      findingsTransitionTimer = setTimeout(function () {
+        findingsTransitionTimer = null;
+        if (modalClosed || generation !== analysisGeneration) return;
         analysisSection.innerHTML = '';
         analysisSection.appendChild(
           el('div', { className: 'amp-fb-analysis-summary' }, [
@@ -771,13 +792,20 @@
         );
         renderFindingsInto(analysisSection);
         analysisSection.style.opacity = '0';
-        requestAnimationFrame(function () {
+        findingsAnimationFrame = requestAnimationFrame(function () {
+          findingsAnimationFrame = null;
+          if (modalClosed || generation !== analysisGeneration) return;
           analysisSection.style.opacity = '1';
         });
       }, 220);
     }
 
     function startAnalysis() {
+      if (modalClosed) return;
+      cancelAnalysis();
+      analysisComplete = false;
+      findings = [];
+      findingChecked = {};
       var getSessionId = opts.getSessionId;
       var currentSessionId = getSessionId ? getSessionId() : null;
       if (!currentSessionId) {
@@ -786,166 +814,110 @@
         return;
       }
       analysisSection.style.display = '';
+      analysisRunning = true;
+      var generation = analysisGeneration;
       updateAnalysisUI('loading');
+      // This deadline includes the POST and any in-flight status request, not
+      // just delays between polls. A hung request must not leave a spinner.
+      analysisDeadlineTimer = setTimeout(function () {
+        if (!isCurrentAnalysis(generation)) return;
+        cancelAnalysis();
+        updateAnalysisUI('error', 'Analysis timed out. Please retry.');
+      }, ANALYSIS_TIMEOUT_MS);
       fetch(apiBase + '/feedback/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ session_id: currentSessionId }),
       })
         .then(function (res) {
-          if (!res.ok) throw new Error('Analysis request failed: ' + res.status);
+          if (!res.ok) throw new Error('Analysis request failed.');
           return res.json();
         })
         .then(function (data) {
-          analysisSessionId = data.analysis_session_id;
-          console.log('[feedback-analysis] Got analysis session:', analysisSessionId);
-          subscribeToSSE(analysisSessionId);
+          var jobId = data && data.analysis_id;
+          if (typeof jobId !== 'string' || !/^[a-f0-9]{32}$/.test(jobId)) {
+            throw new Error('Invalid analysis response.');
+          }
+          if (!isCurrentAnalysis(generation)) {
+            // Cancel may precede the POST response. Reconcile the late job
+            // without reviving its UI or interfering with a newer analysis.
+            cancelJob(jobId);
+            return;
+          }
+          analysisId = jobId;
+          addLogEntry('Analysis in progress\u2026');
+          pollAnalysis(generation, jobId);
         })
-        .catch(function (err) {
-          console.error('[feedback-analysis] Analyze request failed:', err);
-          updateAnalysisUI('error', err.message);
+        .catch(function () {
+          if (!isCurrentAnalysis(generation)) return;
+          cancelAnalysis();
+          updateAnalysisUI('error', 'Analysis failed. Please retry.');
         });
     }
 
-    function subscribeToSSE(sessionId) {
-      var sseUrl = '/events?session=' + encodeURIComponent(sessionId);
-      console.log('[feedback-analysis] Opening SSE:', sseUrl);
-      var evtSource = new EventSource(sseUrl);
-      analysisSSE = evtSource;
-      var foundingsCount = 0;
-
-      evtSource.onopen = function () {
-        console.log('[feedback-analysis] SSE connected');
-        addLogEntry('Connected');
-      };
-
-      // No longer needed — delta extraction is inline in the event handler.
-
-      var deltaCount = 0;
-      evtSource.addEventListener('content_block:delta', function (e) {
-        try {
-          var raw = JSON.parse(e.data);
-          // amplifierd envelope: {event, session_id, data: {delta: {text: "..."}}}
-          var payload = raw.data || raw;
-          var delta = payload.delta;
-          var text = '';
-          if (typeof delta === 'string') {
-            text = delta;
-          } else if (delta && typeof delta === 'object') {
-            text = delta.text || delta.thinking || '';
+    function pollAnalysis(generation, jobId) {
+      if (!isCurrentAnalysis(generation, jobId)) return;
+      fetch(apiBase + '/feedback/analysis/' + encodeURIComponent(jobId), {
+        cache: 'no-store',
+      })
+        .then(function (res) {
+          if (!res.ok) throw new Error('Analysis status request failed.');
+          return res.json();
+        })
+        .then(function (data) {
+          if (!isCurrentAnalysis(generation, jobId)) return;
+          if (!data || data.analysis_id !== jobId) {
+            throw new Error('Invalid analysis response.');
           }
-          deltaCount++;
-          if (deltaCount <= 5 || deltaCount % 50 === 0) {
-            console.log('[feedback-analysis] delta #' + deltaCount,
-              'text=' + (text ? text.length + 'ch' : '(empty)'),
-              'total=' + (responseText.length + text.length) + 'ch',
-              deltaCount <= 2 ? JSON.stringify(raw).substring(0, 200) : '');
+          if (data.status === 'queued' || data.status === 'running') {
+            // Schedule only after a response: status requests never overlap.
+            analysisPollTimer = setTimeout(function () {
+              analysisPollTimer = null;
+              pollAnalysis(generation, jobId);
+            }, ANALYSIS_POLL_MS);
+            return;
           }
-          if (text) {
-            responseText += text;
-          }
-        } catch (ex) { console.warn('[feedback-analysis] delta parse error:', ex); }
-      });
-
-      // Show progress based on tool calls
-      evtSource.addEventListener('tool:pre', function (e) {
-        try {
-          var raw = JSON.parse(e.data);
-          var p = raw.data || raw;  // unwrap envelope
-          var toolName = p.tool_name || p.name || '';
-          var toolInput = p.tool_input || p.arguments || '';
-          if (typeof toolInput === 'object') toolInput = JSON.stringify(toolInput);
-
-          if (toolName === 'bash' && toolInput.indexOf('gh issue') !== -1) {
-            addLogEntry('Searching GitHub issues\u2026');
-          } else if (toolName === 'bash' && toolInput.indexOf('gh ') !== -1) {
-            addLogEntry('Querying GitHub\u2026');
-          } else if (toolName === 'read_file' || (toolName === 'bash' && toolInput.indexOf('transcript') !== -1)) {
-            addLogEntry('Reading session logs\u2026');
-          } else if (toolName === 'bash' && toolInput.indexOf('serve.log') !== -1) {
-            addLogEntry('Checking server logs\u2026');
-          } else if (toolName === 'grep') {
-            addLogEntry('Searching logs\u2026');
-          } else if (toolName) {
-            addLogEntry('Analyzing (' + toolName + ')\u2026');
-          }
-          console.log('[feedback-analysis] tool:pre', toolName);
-        } catch (ex) { /* ignore */ }
-      });
-
-      function onComplete() {
-        if (analysisComplete) return;
-        analysisComplete = true;
-        closeSSE();
-        console.log('[feedback-analysis] Complete. Response length:', responseText.length);
-        findings = extractFindings(responseText);
-        console.log('[feedback-analysis] Extracted', findings.length, 'findings');
-        findings = normalizeAndFilterFindings(findings);
-        console.log('[feedback-analysis] After filtering:', findings.length, 'findings');
-        if (findings.length > 0) {
-          for (var i = 0; i < findings.length; i++) { findingChecked[i] = true; }
-          updateAnalysisUI('complete');
-        } else {
-          updateAnalysisUI('empty');
-        }
-      }
-
-      evtSource.addEventListener('orchestrator:complete', onComplete);
-
-      // execution:end carries the full response in data.response — this is
-      // the authoritative source since content_block:delta events are NOT
-      // published to the EventBus SSE stream (the streaming orchestrator
-      // batches them internally).
-      evtSource.addEventListener('execution:end', function (e) {
-        try {
-          var raw = JSON.parse(e.data);
-          var payload = raw.data || raw;
-          if (payload.response && typeof payload.response === 'string') {
-            console.log('[feedback-analysis] execution:end response length:', payload.response.length);
-            // Prefer execution:end response over accumulated deltas
-            if (!responseText || payload.response.length > responseText.length) {
-              responseText = payload.response;
+          if (data.status === 'completed') {
+            if (!Array.isArray(data.findings) || data.findings.some(function (f) {
+              return !f || typeof f !== 'object' || Array.isArray(f);
+            })) {
+              throw new Error('Invalid analysis findings.');
             }
+            findings = normalizeAndFilterFindings(data.findings);
+            for (var i = 0; i < findings.length; i++) { findingChecked[i] = true; }
+          } else if (data.status !== 'failed' && data.status !== 'cancelled') {
+            throw new Error('Invalid analysis status.');
           }
-        } catch (ex) {
-          console.warn('[feedback-analysis] execution:end parse error:', ex);
-        }
-        onComplete();
-      });
-
-      evtSource.onerror = function (evt) {
-        console.error('[feedback-analysis] SSE error, readyState:', evtSource.readyState);
-        if (analysisComplete) return;
-        // readyState 0 = CONNECTING (retry), 2 = CLOSED
-        if (evtSource.readyState === 2) {
-          // Connection closed — try to parse what we have
-          if (responseText) {
-            findings = normalizeAndFilterFindings(extractFindings(responseText));
-            if (findings.length > 0) {
-              for (var i = 0; i < findings.length; i++) { findingChecked[i] = true; }
-              analysisComplete = true;
-              closeSSE();
-              updateAnalysisUI('complete');
-              return;
-            }
+          clearAnalysisTimers();
+          analysisRunning = false;
+          analysisId = null;
+          analysisComplete = data.status === 'completed';
+          if (analysisComplete) {
+            updateAnalysisUI(findings.length ? 'complete' : 'empty');
+          } else if (data.status === 'failed') {
+            updateAnalysisUI('error', 'Analysis failed. Please retry.');
+          } else {
+            updateAnalysisUI('idle');
           }
-          updateAnalysisUI('error', 'Analysis connection closed.');
-          closeSSE();
-        }
-        // readyState 0 = still trying to reconnect, let it retry
-      };
+        })
+        .catch(function () {
+          if (!isCurrentAnalysis(generation, jobId)) return;
+          cancelAnalysis();
+          updateAnalysisUI('error', 'Analysis failed. Please retry.');
+        });
     }
 
     function cancelAnalysis() {
-      closeSSE();
-      if (analysisSessionId && !analysisComplete) {
-        // Cancel endpoint is at server root, not under apiBase (/chat/api)
-        fetch('/sessions/' + encodeURIComponent(analysisSessionId) + '/cancel', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ immediate: true }),
-        }).catch(function () { /* best effort */ });
-      }
+      var jobId = analysisId;
+      analysisGeneration++;
+      analysisRunning = false;
+      analysisId = null;
+      clearAnalysisTimers();
+      clearTimeout(findingsTransitionTimer);
+      cancelAnimationFrame(findingsAnimationFrame);
+      findingsTransitionTimer = null;
+      findingsAnimationFrame = null;
+      if (jobId && !analysisComplete) { cancelJob(jobId); }
     }
 
     function renderFindingsInto(container) {
@@ -1024,7 +996,7 @@
         if (e.target !== backdrop) return;
         // If analysis is still running, ignore backdrop click
         // (user must use Cancel or X button to dismiss intentionally)
-        if (!analysisComplete && analysisSessionId) return;
+        if (analysisRunning) return;
         closeModal();
       },
     });
@@ -1143,11 +1115,12 @@
 
     // Debug: listen for simulated findings (from AmplifierFeedback.simulateFindings())
     function onSimulate(e) {
+      cancelAnalysis();
       findings = e.detail || [];
+      findingChecked = {};
       for (var i = 0; i < findings.length; i++) { findingChecked[i] = true; }
       analysisComplete = true;
-      closeSSE();
-      updateAnalysisUI('complete');
+      updateAnalysisUI(findings.length ? 'complete' : 'empty');
     }
     window.addEventListener('amp-fb-simulate', onSimulate);
 
@@ -1155,7 +1128,7 @@
     function onKey(e) {
       if (e.key === 'Escape') {
         // If analysis is running, ignore ESC (use Cancel or X button)
-        if (!analysisComplete && analysisSessionId) return;
+        if (analysisRunning) return;
         closeModal();
       }
       if (e.key === 'Tab') {
@@ -1181,6 +1154,7 @@
 
     function closeModal() {
       cancelAnalysis();
+      modalClosed = true;
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('amp-fb-simulate', onSimulate);
       if (backdrop.parentNode) { backdrop.parentNode.removeChild(backdrop); }

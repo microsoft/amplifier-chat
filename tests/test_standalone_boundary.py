@@ -70,6 +70,34 @@ async def test_chat_api_key_boundary(standalone_app, client_ip, headers, status)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("method", "path", "authorized_status"),
+    [
+        ("POST", "/chat/api/feedback/analyze", 404),
+        ("GET", "/chat/api/feedback/analysis/missing", 404),
+        ("DELETE", "/chat/api/feedback/analysis/missing", 404),
+    ],
+)
+async def test_feedback_jobs_keep_daemon_authentication(
+    standalone_app, method, path, authorized_status
+):
+    transport = httpx.ASGITransport(
+        app=standalone_app, client=("198.51.100.20", 12345)
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        data = {"json": {"session_id": "missing"}} if method == "POST" else {}
+        for headers in ({}, {"authorization": "Bearer incorrect-test-key"}):
+            assert (await client.request(method, path, headers=headers, **data)).status_code == 401
+        response = await client.request(
+            method, path,
+            headers={"authorization": "Bearer test-only-boundary-key"},
+            **data,
+        )
+    # Correct credentials reach the scoped API rather than a new unauthenticated bypass.
+    assert response.status_code == authorized_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("headers", "status"),
     [
         ({"host": "unlisted.example"}, 403),
